@@ -103,8 +103,6 @@ export function PanelCard({ panel, index }: Props) {
     setNameDraft(panel.name);
   }
 
-  const ModeIcon = MODE_META[panel.mode.type].Icon;
-
   async function commitName() {
     setEditingName(false);
     const trimmed = nameDraft.trim();
@@ -234,11 +232,8 @@ export function PanelCard({ panel, index }: Props) {
               value={panel.mode.type}
               onValueChange={(v) => changeModeKind(v as ModeKind)}
             >
-              <SelectTrigger className="h-8 w-[150px]">
-                <span className="flex items-center gap-2">
-                  <ModeIcon className="h-3.5 w-3.5" />
-                  <SelectValue />
-                </span>
+              <SelectTrigger className="h-8 w-[160px] [&>span]:!flex [&>span]:items-center [&>span]:gap-2">
+                <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 {(Object.keys(MODE_META) as ModeKind[]).map((kind) => {
@@ -247,7 +242,7 @@ export function PanelCard({ panel, index }: Props) {
                   return (
                     <SelectItem key={kind} value={kind}>
                       <span className="flex items-center gap-2">
-                        <Icon className="h-3.5 w-3.5" />
+                        <Icon className="h-3.5 w-3.5 shrink-0" />
                         {m.label}
                       </span>
                     </SelectItem>
