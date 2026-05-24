@@ -330,12 +330,13 @@ export function MirrorSettings({ source, onChange }: Props) {
                   variant="outline"
                   size="sm"
                   onClick={pickRegion}
-                  disabled={picking}
+                  disabled={picking || !currentDisplay}
                 >
                   <Crosshair className="h-3.5 w-3.5" />
                   {picking
                     ? 'Selecting…'
-                    : regionMatchesDisplay(source.region, currentDisplay!)
+                    : currentDisplay &&
+                      regionMatchesDisplay(source.region, currentDisplay)
                     ? 'Pick region…'
                     : 'Re-pick'}
                 </Button>

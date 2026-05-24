@@ -73,10 +73,20 @@ const MODE_META: Record<
   },
 };
 
+// Default mode bodies used when the user switches the mode dropdown. The
+// Mirror default is a Screen source with `displayId: null` (meaning "primary,
+// resolve when displays load") and a placeholder region — MirrorSettings will
+// snap it to the actual display's bounds as soon as `listDisplays()` resolves.
+// Switching to Mirror MUST NOT open the region picker overlay on its own; the
+// picker is only opened when the user explicitly clicks "Pick region…".
 const DEFAULT_FOR_KIND: Record<ModeKind, ModeConfig> = {
   mirror: {
     type: 'mirror',
-    source: { type: 'screen', region: { x: 0, y: 0, w: 1280, h: 720 } },
+    source: {
+      type: 'screen',
+      region: { x: 0, y: 0, w: 1280, h: 720 },
+      displayId: null,
+    },
   },
   solid: { type: 'solid', color: { r: 200, g: 140, b: 80 } },
   scene: { type: 'scene', preset: 1 },

@@ -9,6 +9,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { Toaster } from '@/components/ui/sonner';
 import { AppHeader } from '@/components/AppHeader';
 import { EmptyState } from '@/components/EmptyState';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { PairDialog } from '@/components/PairDialog';
 import { PanelCard } from '@/components/PanelCard';
 import { api } from '@/lib/api';
@@ -22,6 +23,17 @@ import { usePanels } from '@/stores/panels';
 import { toast } from 'sonner';
 
 export default function App() {
+  // Wrap the whole shell so a render crash in any panel card surfaces a
+  // visible error card instead of a blank window. Without this, a TypeError
+  // in (e.g.) MirrorSettings would silently unmount the entire UI.
+  return (
+    <ErrorBoundary>
+      <AppInner />
+    </ErrorBoundary>
+  );
+}
+
+function AppInner() {
   const panels = usePanels((s) => s.panels);
   const loaded = usePanels((s) => s.loaded);
   const loading = usePanels((s) => s.loading);
