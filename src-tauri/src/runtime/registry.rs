@@ -19,8 +19,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use btleplug::api::{Central, CentralEvent, Manager as _, Peripheral as _, ScanFilter};
+use btleplug::platform::Manager;
+use futures::StreamExt;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, RwLock};
 use tokio::task::JoinHandle;
@@ -29,7 +33,8 @@ use uuid::Uuid;
 
 use crate::config::Config;
 use crate::ipc::{
-    LightType, ModeConfig, Panel, PanelColorUpdate, PanelStatus, PanelStatusChanged,
+    DiscoveredDevice, LightType, ModeConfig, Panel, PanelColorUpdate, PanelStatus,
+    PanelStatusChanged,
 };
 use crate::lights::neewer::NeewerLight;
 use crate::lights::Light;
@@ -338,6 +343,18 @@ impl RunnerRegistry {
         self.spawn_runner_for(&panel).await?;
         self.config.write().await.panels.push(panel.clone());
         self.persist().await?;
+
+        // Auto-connect + auto-start so the user sees activity immediately.
+        // The mode is Off by default, so this just opens the BLE link and
+        // starts the tick loop; nothing is written to the panel until the
+        // user picks a real mode in the UI.
+        if let Err(e) = self.send(&panel.id, RunnerCommand::Connect).await {
+            warn!(panel = %panel.id, error = %e, "auto-connect after pair failed");
+        }
+        if let Err(e) = self.send(&panel.id, RunnerCommand::Start).await {
+            warn!(panel = %panel.id, error = %e, "auto-start after pair failed");
+        }
+
         Ok(panel)
     }
 
@@ -464,10 +481,6 @@ impl RunnerRegistry {
 
     /// Kick off a BLE scan. Returns immediately; results stream out via the
     /// `scan-result` event and the scan auto-stops after `timeout_ms`.
-    ///
-    /// NOTE(team-c): the actual BLE scan loop lives in `lights::neewer` once
-    /// Team A wires `btleplug::Manager`. For now we spawn a placeholder task
-    /// that just respects the timeout so the IPC surface is testable.
     pub async fn start_scan(&self, timeout_ms: u64) -> Result<()> {
         // Don't stack scans — if one is already running, cancel it first.
         if let Some(handle) = self.scan_task.write().await.take() {
@@ -475,14 +488,19 @@ impl RunnerRegistry {
         }
         let app = self.app_handle.clone();
         let handle = tokio::spawn(async move {
-            // TODO(team-a/team-c): drive btleplug central, emit ScanResult per
-            // discovered peripheral, mark `looks_like_neewer` by name prefix.
-            tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)).await;
-            let _ = app; // keep the handle alive across the await
+            if let Err(e) = run_scan(app.clone(), timeout_ms).await {
+                warn!(error = %e, "BLE scan ended with error");
+                let _ = app.emit(
+                    "app-error",
+                    serde_json::json!({
+                        "message": e.to_string(),
+                        "kind": "scan",
+                    }),
+                );
+            }
         });
         *self.scan_task.write().await = Some(handle);
         info!(timeout_ms, "BLE scan started");
-        let _ = EVT_SCAN_RESULT; // referenced once Team A starts emitting
         Ok(())
     }
 
@@ -523,3 +541,83 @@ impl RunnerRegistry {
 
 /// Convenience type — most call sites want `Arc<RunnerRegistry>`.
 pub type SharedRegistry = Arc<RunnerRegistry>;
+
+// ---------------------------------------------------------------------------
+// BLE scan driver
+// ---------------------------------------------------------------------------
+
+/// Run a BLE scan for `timeout_ms`, emitting one `scan-result` event per
+/// discovered/updated peripheral. Errors propagate up so the caller can
+/// surface them via `app-error`.
+async fn run_scan(app: AppHandle, timeout_ms: u64) -> Result<()> {
+    let manager = Manager::new().await.context("init BLE manager")?;
+    let adapters = manager.adapters().await.context("list BLE adapters")?;
+    let adapter = adapters
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("no BLE adapter available — is Bluetooth on?"))?;
+
+    adapter
+        .start_scan(ScanFilter::default())
+        .await
+        .context("start_scan")?;
+    let mut events = adapter.events().await.context("BLE event stream")?;
+
+    // Emit anything already known (some platforms surface previously-discovered
+    // peripherals immediately).
+    if let Ok(known) = adapter.peripherals().await {
+        for p in known {
+            emit_peripheral(&app, &p).await;
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, events.next()).await {
+            Ok(Some(ev)) => {
+                let id = match ev {
+                    CentralEvent::DeviceDiscovered(id) | CentralEvent::DeviceUpdated(id) => id,
+                    _ => continue,
+                };
+                if let Ok(p) = adapter.peripheral(&id).await {
+                    emit_peripheral(&app, &p).await;
+                }
+            }
+            Ok(None) => break,
+            Err(_) => break, // timeout
+        }
+    }
+
+    let _ = adapter.stop_scan().await;
+    info!("BLE scan completed");
+    Ok(())
+}
+
+async fn emit_peripheral(app: &AppHandle, p: &btleplug::platform::Peripheral) {
+    let address = p.id().to_string();
+    let (name, rssi) = match p.properties().await {
+        Ok(Some(props)) => (props.local_name.clone(), props.rssi),
+        _ => (None, None),
+    };
+    let looks_like_neewer = name
+        .as_ref()
+        .map(|n| {
+            let up = n.to_uppercase();
+            up.starts_with("NEEWER") || up.starts_with("NW-")
+        })
+        .unwrap_or(false);
+
+    let device = DiscoveredDevice {
+        address,
+        name,
+        rssi,
+        looks_like_neewer,
+    };
+    if let Err(e) = app.emit(EVT_SCAN_RESULT, &device) {
+        warn!(error = %e, "failed to emit scan-result");
+    }
+}

@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use once_cell::sync::Lazy;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::watch;
 
 use crate::ipc::Rect;
 use crate::sources::{Frame, Source};
@@ -146,6 +146,7 @@ fn crop_bgra_to_rgb(raw: &RawFrame, rect: Rect) -> Frame {
 mod capture {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::Mutex;
 
     /// Key into the per-display capture map. `None` is the "primary display"
     /// pseudo-key — most users only have one display, and not every backend
@@ -156,15 +157,15 @@ mod capture {
         rx: watch::Receiver<RawFrame>,
     }
 
+    // std::sync::Mutex (not tokio's) — the critical section is a HashMap
+    // lookup with no awaits, so a sync mutex is correct and avoids the
+    // `blocking_lock` panic when called from inside a tokio worker.
     static REGISTRY: Lazy<Mutex<HashMap<Key, Entry>>> =
         Lazy::new(|| Mutex::new(HashMap::new()));
 
     /// Subscribe to the (lazy-initialized) capture stream for `display_id`.
     pub fn subscribe(display_id: Key) -> anyhow::Result<watch::Receiver<RawFrame>> {
-        // Block briefly on the async mutex. Source construction is rare and
-        // off the hot path. Use blocking_lock so this is callable from any
-        // context (sync or async).
-        let mut reg = REGISTRY.blocking_lock();
+        let mut reg = REGISTRY.lock().expect("screen capture registry mutex poisoned");
         if let Some(entry) = reg.get(&display_id) {
             return Ok(entry.rx.clone());
         }

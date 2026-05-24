@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>Neewer Ambilight uses Bluetooth Low Energy to discover and control your NEEWER LED panels.</string>
+    <key>NSBluetoothPeripheralUsageDescription</key>
+    <string>Neewer Ambilight uses Bluetooth Low Energy to discover and control your NEEWER LED panels.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Not used.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Not used.</string>
+</dict>
+</plist>
