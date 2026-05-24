@@ -18,6 +18,7 @@
 //! won't have to change when Team A swaps it in — only this file will.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,17 +72,28 @@ enum RunnerCommand {
 struct ManagedRunner {
     panel_id: String,
     tx: mpsc::Sender<RunnerCommand>,
+    /// Shared per-panel brightness (0..=100). The runner reads this on every
+    /// color tick to scale the V channel; UI updates write to it.
+    brightness: Arc<AtomicU8>,
     task: Option<JoinHandle<()>>,
 }
 
 impl ManagedRunner {
-    fn spawn(panel_id: String, light: Box<dyn Light>, app: AppHandle) -> Self {
+    fn spawn(
+        panel_id: String,
+        light: Box<dyn Light>,
+        app: AppHandle,
+        initial_brightness: u8,
+    ) -> Self {
         let (tx, rx) = mpsc::channel::<RunnerCommand>(16);
         let id_for_task = panel_id.clone();
-        let task = tokio::spawn(run_loop(id_for_task, light, rx, app));
+        let brightness = Arc::new(AtomicU8::new(initial_brightness.min(100)));
+        let brightness_for_task = brightness.clone();
+        let task = tokio::spawn(run_loop(id_for_task, light, rx, app, brightness_for_task));
         Self {
             panel_id,
             tx,
+            brightness,
             task: Some(task),
         }
     }
@@ -91,6 +103,11 @@ impl ManagedRunner {
             .send(cmd)
             .await
             .map_err(|_| anyhow::anyhow!("runner for {} has terminated", self.panel_id))
+    }
+
+    fn set_brightness(&self, brightness: u8) {
+        self.brightness
+            .store(brightness.min(100), Ordering::Relaxed);
     }
 
     async fn shutdown(mut self) {
@@ -108,6 +125,7 @@ async fn run_loop(
     mut light: Box<dyn Light>,
     mut rx: mpsc::Receiver<RunnerCommand>,
     app: AppHandle,
+    brightness: Arc<AtomicU8>,
 ) {
     let mut mode: Box<dyn Mode> = Box::new(OffMode);
     let mut running = false;
@@ -170,9 +188,19 @@ async fn run_loop(
                 if !running || !connected { continue; }
                 match mode.tick().await {
                     Ok(Emit::Color(rgb)) => {
-                        if let Err(err) = light.set_rgb(rgb).await {
-                            warn!(panel = %panel_id, error = %err, "set_rgb failed");
+                        // Apply the per-panel brightness gain: convert sRGB →
+                        // HSI (with the standard saturation floor of 40 so
+                        // desaturated samples still drive visible color),
+                        // scale the V channel by brightness/100, then push
+                        // HSI to the light directly to avoid the round-trip.
+                        let gain = brightness.load(Ordering::Relaxed).min(100);
+                        let mut hsi = crate::processing::color::srgb_to_hsi_with_floor(rgb, 40);
+                        hsi.v = ((hsi.v as u16 * gain as u16) / 100) as u8;
+                        if let Err(err) = light.set_hsi(hsi).await {
+                            warn!(panel = %panel_id, error = %err, "set_hsi failed");
                         }
+                        // Surface the *source* color to the UI swatch — the
+                        // slider is a separate visual indicator of gain.
                         emit_color(&app, &panel_id, rgb);
                     }
                     Ok(Emit::Scene(preset)) => {
@@ -337,6 +365,7 @@ impl RunnerRegistry {
             mode: ModeConfig::Off,
             auto_start: false,
             status: PanelStatus::Disconnected,
+            brightness: 100,
         };
         info!(panel = %panel.id, address = %panel.address, "pairing panel");
 
@@ -518,8 +547,43 @@ impl RunnerRegistry {
 
     async fn spawn_runner_for(&self, panel: &Panel) -> Result<()> {
         let light = build_light(panel.light_type, &panel.address)?;
-        let runner = ManagedRunner::spawn(panel.id.clone(), light, self.app_handle.clone());
+        let runner = ManagedRunner::spawn(
+            panel.id.clone(),
+            light,
+            self.app_handle.clone(),
+            panel.brightness,
+        );
         self.runners.write().await.insert(panel.id.clone(), runner);
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Brightness
+    // -----------------------------------------------------------------------
+
+    /// Set the per-panel master brightness (0..=100). Applies live to the
+    /// running color tick and persists immediately.
+    pub async fn set_brightness(&self, panel_id: &str, brightness: u8) -> Result<()> {
+        let brightness = brightness.min(100);
+        // Update the live runner's shared atomic first so the next tick picks
+        // up the new gain without waiting for any IO.
+        {
+            let runners = self.runners.read().await;
+            let runner = runners
+                .get(panel_id)
+                .ok_or_else(|| anyhow::anyhow!("no runner for panel {panel_id}"))?;
+            runner.set_brightness(brightness);
+        }
+        // Persist the change.
+        let mut cfg = self.config.write().await;
+        let panel = cfg
+            .panels
+            .iter_mut()
+            .find(|p| p.id == panel_id)
+            .ok_or_else(|| anyhow::anyhow!("no such panel: {panel_id}"))?;
+        panel.brightness = brightness;
+        drop(cfg);
+        self.persist().await?;
         Ok(())
     }
 

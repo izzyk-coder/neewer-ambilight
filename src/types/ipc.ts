@@ -71,6 +71,9 @@ export interface Panel {
   mode: ModeConfig;
   autoStart: boolean;
   status: PanelStatus;
+  /// Per-panel master brightness gain (0..=100). Affects Mirror and Solid;
+  /// Scene presets and Off are unaffected.
+  brightness: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -112,6 +115,15 @@ export interface AppErrorEvent {
 
 export interface PickRegionResult {
   region: Rect | null;
+}
+
+// One attached display (monitor). Bounds are in absolute, top-left-origin
+// screen coordinates.
+export interface DisplayInfo {
+  id: number;
+  name: string;
+  bounds: Rect;
+  primary: boolean;
 }
 
 // ---------------------------------------------------------------------------

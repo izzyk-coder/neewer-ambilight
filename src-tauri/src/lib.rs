@@ -9,6 +9,8 @@
 //!   - `runtime`     — PanelRunner per panel + global RunnerRegistry
 //!   - `config`      — persist panels + per-panel settings to disk
 //!   - `commands`    — `#[tauri::command]` handlers wired into the JS bridge
+//!   - `region_picker` — multi-display enumeration + transparent overlay
+//!                       window driving the screen-region picker
 
 use std::sync::Arc;
 
@@ -22,6 +24,7 @@ pub mod processing;
 pub mod runtime;
 pub mod config;
 pub mod commands;
+pub mod region_picker;
 
 use crate::runtime::registry::RunnerRegistry;
 
@@ -61,11 +64,14 @@ pub fn run() {
             commands::connect_panel,
             commands::disconnect_panel,
             commands::set_panel_mode,
+            commands::set_panel_brightness,
             commands::start_panel,
             commands::stop_panel,
             commands::start_all,
             commands::stop_all,
             commands::pick_screen_region,
+            commands::report_region_pick,
+            commands::list_displays,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

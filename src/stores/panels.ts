@@ -27,6 +27,7 @@ type PanelsState = {
   updateMode: (panelId: string, mode: ModeConfig) => void;
   updateName: (panelId: string, name: string) => void;
   updateColor: (panelId: string, color: ColorRgb) => void;
+  updateBrightness: (panelId: string, brightness: number) => void;
 };
 
 export const usePanels = create<PanelsState>((set) => ({
@@ -83,5 +84,12 @@ export const usePanels = create<PanelsState>((set) => ({
   updateColor: (panelId, color) =>
     set((state) => ({
       liveColors: { ...state.liveColors, [panelId]: color },
+    })),
+
+  updateBrightness: (panelId, brightness) =>
+    set((state) => ({
+      panels: state.panels.map((p) =>
+        p.id === panelId ? { ...p, brightness } : p,
+      ),
     })),
 }));

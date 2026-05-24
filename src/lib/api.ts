@@ -4,10 +4,12 @@
 
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  DisplayInfo,
   LightType,
   ModeConfig,
   Panel,
   PickRegionResult,
+  Rect,
 } from '@/types/ipc';
 
 export const api = {
@@ -35,6 +37,9 @@ export const api = {
   setPanelMode: (panelId: string, mode: ModeConfig) =>
     invoke<void>('set_panel_mode', { panelId, mode }),
 
+  setPanelBrightness: (panelId: string, brightness: number) =>
+    invoke<void>('set_panel_brightness', { panelId, brightness }),
+
   startPanel: (panelId: string) =>
     invoke<void>('start_panel', { panelId }),
 
@@ -50,8 +55,20 @@ export const api = {
   stopScan: () => invoke<void>('stop_scan'),
 
   // ---- pickers ---------------------------------------------------------
-  pickScreenRegion: () =>
-    invoke<PickRegionResult>('pick_screen_region'),
+  listDisplays: () => invoke<DisplayInfo[]>('list_displays'),
+
+  pickScreenRegion: (displayId?: number | null) =>
+    invoke<PickRegionResult>('pick_screen_region', {
+      displayId: displayId ?? null,
+    }),
+
+  /**
+   * Internal use only — called by the region-picker overlay window to deliver
+   * its result back to the awaiting `pickScreenRegion` call. The main UI
+   * should never invoke this directly.
+   */
+  reportRegionPick: (rect: Rect | null) =>
+    invoke<void>('report_region_pick', { rect }),
 };
 
 export type Api = typeof api;

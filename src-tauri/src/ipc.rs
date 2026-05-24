@@ -132,6 +132,15 @@ pub struct Panel {
     pub mode: ModeConfig,
     pub auto_start: bool,
     pub status: PanelStatus,
+    /// Per-panel master brightness gain (0..=100). Applied to every color
+    /// emitted in Mirror and Solid modes; Scene and Off are unaffected.
+    /// Older configs missing this field default to 100.
+    #[serde(default = "default_brightness")]
+    pub brightness: u8,
+}
+
+fn default_brightness() -> u8 {
+    100
 }
 
 // ---------------------------------------------------------------------------
@@ -201,4 +210,20 @@ pub struct AppError {
 #[serde(rename_all = "camelCase")]
 pub struct PickRegionResult {
     pub region: Option<Rect>,
+}
+
+/// One attached display (monitor). Bounds are in absolute, top-left-origin
+/// screen coordinates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayInfo {
+    /// Platform display identifier (`CGDirectDisplayID` on macOS). Stable
+    /// across queries within a session.
+    pub id: u32,
+    /// Friendly name suitable for a dropdown ("Built-in display", "DELL U2723QE").
+    pub name: String,
+    /// Absolute screen-coordinate bounds of this display.
+    pub bounds: Rect,
+    /// True for the user's primary / main display.
+    pub primary: bool,
 }

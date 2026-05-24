@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, State};
 
-use crate::ipc::{LightType, ModeConfig, Panel, PickRegionResult};
+use crate::ipc::{DisplayInfo, LightType, ModeConfig, Panel, PickRegionResult, Rect};
+use crate::region_picker;
 use crate::runtime::registry::RunnerRegistry;
 
 /// Adapter — every command returns `Result<T, String>` for the JS bridge.
@@ -153,17 +154,63 @@ pub async fn stop_all(reg: State<'_, Arc<RunnerRegistry>>) -> Result<(), String>
 }
 
 // ---------------------------------------------------------------------------
+// Brightness
+// ---------------------------------------------------------------------------
+
+/// Set the per-panel master brightness (0..=100). Affects Mirror and Solid
+/// modes; Scene presets and Off are unaffected.
+#[tauri::command]
+pub async fn set_panel_brightness(
+    reg: State<'_, Arc<RunnerRegistry>>,
+    panel_id: String,
+    brightness: u8,
+) -> Result<(), String> {
+    reg.set_brightness(&panel_id, brightness)
+        .await
+        .map_err(to_err)
+}
+
+// ---------------------------------------------------------------------------
+// Display enumeration
+// ---------------------------------------------------------------------------
+
+/// Enumerate displays attached to the machine. Returns at least one entry on
+/// every supported platform so the UI can always render a picker.
+#[tauri::command]
+pub async fn list_displays() -> Result<Vec<DisplayInfo>, String> {
+    tokio::task::spawn_blocking(region_picker::list_displays)
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(to_err)
+}
+
+// ---------------------------------------------------------------------------
 // Screen-region picker
 // ---------------------------------------------------------------------------
 
-/// Open the fullscreen transparent overlay and return whatever rectangle the
-/// user drew. v1: stubbed to return `None`; the frontend falls back to a
-/// numeric dialog. See plan §22 — the overlay window will call back into a
-/// `report_region_pick` command with the rect, and this command awaits a
-/// oneshot. Wiring deferred until the overlay window is built.
+/// Open the fullscreen transparent overlay on the given display and return
+/// whatever rectangle the user drew (or `None` if cancelled / timed out).
+///
+/// The overlay lives in the same web bundle as the main UI; the frontend
+/// routes on `?picker=region` and reports the result back via the
+/// `report_region_pick` command.
 #[tauri::command]
-pub async fn pick_screen_region(_app: AppHandle) -> Result<PickRegionResult, String> {
-    // TODO(team-c, post-frontend): open transparent fullscreen window, await
-    // oneshot delivery from `report_region_pick`.
-    Ok(PickRegionResult { region: None })
+pub async fn pick_screen_region(
+    app: AppHandle,
+    display_id: Option<u32>,
+) -> Result<PickRegionResult, String> {
+    let region = region_picker::pick_region(app, display_id)
+        .await
+        .map_err(to_err)?;
+    Ok(PickRegionResult { region })
+}
+
+/// Called from the overlay window when the user finishes (or cancels) a
+/// drag-to-select. `rect: None` means cancellation. Always returns Ok — the
+/// picker window can close itself even if the awaiting `pick_screen_region`
+/// has already gone away.
+#[tauri::command]
+pub async fn report_region_pick(rect: Option<Rect>) -> Result<(), String> {
+    region_picker::report_pick(rect);
+    Ok(())
 }

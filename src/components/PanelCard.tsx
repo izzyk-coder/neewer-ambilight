@@ -5,7 +5,7 @@
 //   - live color swatch (subscribed via the store)
 //   - per-panel start/stop + overflow menu (rename, unpair, disconnect)
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Crosshair,
@@ -15,12 +15,14 @@ import {
   Play,
   Power,
   Sparkles,
+  Sun,
   Trash2,
   Unplug,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { Slider } from '@/components/ui/slider';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -90,10 +92,68 @@ export function PanelCard({ panel, index }: Props) {
   const liveColor = usePanels((s) => s.liveColors[panel.id]);
   const updateMode = usePanels((s) => s.updateMode);
   const updateName = usePanels((s) => s.updateName);
+  const updateBrightness = usePanels((s) => s.updateBrightness);
   const removePanel = usePanels((s) => s.removePanel);
 
   const [editingName, setEditingName] = useState(false);
   const [running, setRunning] = useState(false);
+
+  // Brightness — local state for snappy slider, debounced backend writes.
+  // We track the last value the user dragged to so the on-release commit can
+  // bypass the debounce timer.
+  const [brightnessDraft, setBrightnessDraft] = useState<number>(
+    panel.brightness ?? 100,
+  );
+  const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingBrightness = useRef<number>(brightnessDraft);
+  // Sync local draft if the panel's brightness changes from outside (e.g.
+  // backend hydration or a second window updating the same panel).
+  useEffect(() => {
+    setBrightnessDraft(panel.brightness ?? 100);
+    pendingBrightness.current = panel.brightness ?? 100;
+  }, [panel.brightness]);
+  // Clean up any pending debounce timer on unmount so we don't fire stale
+  // updates against an unmounted card.
+  useEffect(
+    () => () => {
+      if (debounceTimer.current) clearTimeout(debounceTimer.current);
+    },
+    [],
+  );
+
+  async function commitBrightness(value: number) {
+    try {
+      await api.setPanelBrightness(panel.id, value);
+      updateBrightness(panel.id, value);
+    } catch (err) {
+      toast.error('Could not update brightness', {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  function handleBrightnessChange(values: number[]) {
+    const value = values[0] ?? 100;
+    setBrightnessDraft(value);
+    pendingBrightness.current = value;
+    if (debounceTimer.current) clearTimeout(debounceTimer.current);
+    debounceTimer.current = setTimeout(() => {
+      debounceTimer.current = null;
+      void commitBrightness(pendingBrightness.current);
+    }, 150);
+  }
+
+  function handleBrightnessCommit(values: number[]) {
+    // Release: flush the pending debounced call so the final value
+    // commits immediately even if the 150ms timer hasn't fired yet.
+    const value = values[0] ?? pendingBrightness.current;
+    if (debounceTimer.current) {
+      clearTimeout(debounceTimer.current);
+      debounceTimer.current = null;
+    }
+    pendingBrightness.current = value;
+    void commitBrightness(value);
+  }
   // "Adjust state when a prop changes" pattern: store the last canonical
   // name we've seen as state, and reset the draft whenever it changes.
   const [seenName, setSeenName] = useState(panel.name);
@@ -328,6 +388,31 @@ export function PanelCard({ panel, index }: Props) {
             </motion.div>
           </AnimatePresence>
         </div>
+
+        {/* ---- brightness -------------------------------------------- */}
+        <motion.div
+          layout
+          className="border-t border-border/70 px-5 py-4"
+        >
+          <div className="mb-2 flex items-center justify-between">
+            <div className="flex items-center gap-2 text-[11px] uppercase tracking-wider text-muted-foreground">
+              <Sun className="h-3.5 w-3.5" />
+              Brightness
+            </div>
+            <span className="font-mono text-xs tabular-nums text-muted-foreground">
+              {brightnessDraft}%
+            </span>
+          </div>
+          <Slider
+            value={[brightnessDraft]}
+            min={0}
+            max={100}
+            step={1}
+            onValueChange={handleBrightnessChange}
+            onValueCommit={handleBrightnessCommit}
+            aria-label="Panel brightness"
+          />
+        </motion.div>
 
         {/* ---- footer ------------------------------------------------ */}
         <div className="flex items-center justify-between gap-3 border-t border-border/70 px-5 py-3">
