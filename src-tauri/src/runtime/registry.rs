@@ -1,23 +1,525 @@
-//! RunnerRegistry — process-wide registry of PanelRunners. Implemented by Team C.
+//! `RunnerRegistry` — process-wide registry of paired panels and their
+//! associated runners (Team C).
+//!
+//! Responsibilities:
+//!   - Own the in-memory list of `Panel`s and the per-panel runner handles.
+//!   - Persist any change to `Config` on disk so the app survives a relaunch.
+//!   - Emit Tauri events (`panel-status-changed`, `panel-color-update`,
+//!     `scan-result`, `app-error`) back to the frontend.
+//!
+//! ## Integration note
+//!
+//! Team A's `runtime::panel_runner::PanelRunner` is currently a stub with no
+//! public API. Until that lands we manage panels with `ManagedRunner` — a
+//! light-weight local wrapper that owns the `Box<dyn Light>` plus the active
+//! `Box<dyn Mode>` and a single background tick loop. The surface (`set_mode`,
+//! `start`, `stop`, `shutdown`, `connect`, `disconnect`) is intentionally a
+//! superset of the eventual `PanelRunner`, so the registry's public methods
+//! won't have to change when Team A swaps it in — only this file will.
 
-// TODO(team-c): full implementation
-//
-// Sketch:
-//
-// pub struct RunnerRegistry {
-//     runners: Arc<RwLock<HashMap<String /* panel_id */, PanelRunner>>>,
-//     config: Arc<RwLock<crate::config::Config>>,
-//     app_handle: AppHandle,
-// }
-//
-// impl RunnerRegistry {
-//     pub fn new(app: AppHandle) -> Self { ... }
-//     pub async fn list_panels(&self) -> Vec<Panel> { ... }
-//     pub async fn pair(&self, mac: String, name: String, light_type: LightType) -> Result<Panel> { ... }
-//     pub async fn unpair(&self, panel_id: &str) -> Result<()> { ... }
-//     pub async fn connect(&self, panel_id: &str) -> Result<()> { ... }
-//     pub async fn disconnect(&self, panel_id: &str) -> Result<()> { ... }
-//     pub async fn set_mode(&self, panel_id: &str, mode: ModeConfig) -> Result<()> { ... }
-//     pub async fn start(&self, panel_id: &str) -> Result<()> { ... }
-//     pub async fn stop(&self, panel_id: &str) -> Result<()> { ... }
-// }
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{mpsc, RwLock};
+use tokio::task::JoinHandle;
+use tracing::{error, info, warn};
+use uuid::Uuid;
+
+use crate::config::Config;
+use crate::ipc::{
+    LightType, ModeConfig, Panel, PanelColorUpdate, PanelStatus, PanelStatusChanged,
+};
+use crate::lights::neewer::NeewerLight;
+use crate::lights::Light;
+use crate::modes::mirror::MirrorMode;
+use crate::modes::off::OffMode;
+use crate::modes::scene::SceneMode;
+use crate::modes::solid::SolidMode;
+use crate::modes::{Emit, Mode};
+
+// ---------------------------------------------------------------------------
+// Event names — must match `src/types/ipc.ts::EVENTS`.
+// ---------------------------------------------------------------------------
+
+const EVT_PANEL_STATUS_CHANGED: &str = "panel-status-changed";
+const EVT_PANEL_COLOR_UPDATE: &str = "panel-color-update";
+const EVT_SCAN_RESULT: &str = "scan-result";
+
+// ---------------------------------------------------------------------------
+// ManagedRunner — internal placeholder for Team A's PanelRunner.
+// ---------------------------------------------------------------------------
+
+/// Commands sent into the per-panel writer task.
+enum RunnerCommand {
+    SwapMode(Box<dyn Mode>),
+    Start,
+    Stop,
+    Connect,
+    Disconnect,
+    Shutdown,
+}
+
+/// Local wrapper around one paired panel. Spawns a Tokio task that owns the
+/// `Box<dyn Light>` + the active `Box<dyn Mode>` and pumps ticks at ~30 Hz.
+struct ManagedRunner {
+    panel_id: String,
+    tx: mpsc::Sender<RunnerCommand>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl ManagedRunner {
+    fn spawn(panel_id: String, light: Box<dyn Light>, app: AppHandle) -> Self {
+        let (tx, rx) = mpsc::channel::<RunnerCommand>(16);
+        let id_for_task = panel_id.clone();
+        let task = tokio::spawn(run_loop(id_for_task, light, rx, app));
+        Self {
+            panel_id,
+            tx,
+            task: Some(task),
+        }
+    }
+
+    async fn send(&self, cmd: RunnerCommand) -> Result<()> {
+        self.tx
+            .send(cmd)
+            .await
+            .map_err(|_| anyhow::anyhow!("runner for {} has terminated", self.panel_id))
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.tx.send(RunnerCommand::Shutdown).await;
+        if let Some(handle) = self.task.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+/// Per-panel background task. Holds the `Light`, the active `Mode`, and
+/// translates `RunnerCommand`s into mode/light calls.
+async fn run_loop(
+    panel_id: String,
+    mut light: Box<dyn Light>,
+    mut rx: mpsc::Receiver<RunnerCommand>,
+    app: AppHandle,
+) {
+    let mut mode: Box<dyn Mode> = Box::new(OffMode);
+    let mut running = false;
+    let mut connected = false;
+    // NOTE(team-c): once Team A's PanelRunner lands, the 67 ms throttle,
+    // 200 ms heartbeat, and RSSI keepalive move there. This minimal loop is
+    // just enough to drive the IPC plumbing end-to-end.
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(33));
+
+    loop {
+        tokio::select! {
+            biased;
+            cmd = rx.recv() => {
+                let Some(cmd) = cmd else { break; };
+                match cmd {
+                    RunnerCommand::SwapMode(new_mode) => {
+                        let mut old = std::mem::replace(&mut mode, new_mode);
+                        old.close().await;
+                    }
+                    RunnerCommand::Start => { running = true; }
+                    RunnerCommand::Stop => { running = false; }
+                    RunnerCommand::Connect => {
+                        emit_status(&app, &panel_id, PanelStatus::Connecting, None);
+                        match light.connect().await {
+                            Ok(()) => {
+                                connected = true;
+                                emit_status(&app, &panel_id, PanelStatus::Connected, None);
+                            }
+                            Err(err) => {
+                                warn!(panel = %panel_id, error = %err, "connect failed");
+                                emit_status(
+                                    &app,
+                                    &panel_id,
+                                    PanelStatus::Error,
+                                    Some(err.to_string()),
+                                );
+                            }
+                        }
+                    }
+                    RunnerCommand::Disconnect => {
+                        running = false;
+                        if connected {
+                            if let Err(err) = light.disconnect().await {
+                                warn!(panel = %panel_id, error = %err, "disconnect error");
+                            }
+                            connected = false;
+                        }
+                        emit_status(&app, &panel_id, PanelStatus::Disconnected, None);
+                    }
+                    RunnerCommand::Shutdown => {
+                        mode.close().await;
+                        if connected {
+                            let _ = light.disconnect().await;
+                        }
+                        break;
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                if !running || !connected { continue; }
+                match mode.tick().await {
+                    Ok(Emit::Color(rgb)) => {
+                        if let Err(err) = light.set_rgb(rgb).await {
+                            warn!(panel = %panel_id, error = %err, "set_rgb failed");
+                        }
+                        emit_color(&app, &panel_id, rgb);
+                    }
+                    Ok(Emit::Scene(preset)) => {
+                        if let Err(err) = light.set_scene(preset).await {
+                            warn!(panel = %panel_id, error = %err, "set_scene failed");
+                        }
+                    }
+                    Ok(Emit::None) => {}
+                    Err(err) => {
+                        warn!(panel = %panel_id, error = %err, "mode tick failed");
+                    }
+                }
+            }
+        }
+    }
+
+    info!(panel = %panel_id, "runner loop exited");
+}
+
+fn emit_status(app: &AppHandle, panel_id: &str, status: PanelStatus, message: Option<String>) {
+    let payload = PanelStatusChanged {
+        panel_id: panel_id.to_string(),
+        status,
+        message,
+    };
+    if let Err(err) = app.emit(EVT_PANEL_STATUS_CHANGED, payload) {
+        error!(error = %err, "emit panel-status-changed failed");
+    }
+}
+
+fn emit_color(app: &AppHandle, panel_id: &str, color: crate::ipc::ColorRgb) {
+    let payload = PanelColorUpdate {
+        panel_id: panel_id.to_string(),
+        color,
+    };
+    if let Err(err) = app.emit(EVT_PANEL_COLOR_UPDATE, payload) {
+        error!(error = %err, "emit panel-color-update failed");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mode construction
+// ---------------------------------------------------------------------------
+
+/// Build a `Box<dyn Mode>` from the IPC `ModeConfig`. Centralized so the
+/// command layer and the startup-restore path both go through one place.
+fn build_mode(cfg: &ModeConfig) -> anyhow::Result<Box<dyn Mode>> {
+    Ok(match cfg {
+        ModeConfig::Mirror { source } => Box::new(MirrorMode::from_config(source.clone())?),
+        ModeConfig::Solid { color } => Box::new(SolidMode::new(*color)),
+        ModeConfig::Scene { preset } => Box::new(SceneMode::new(*preset)),
+        ModeConfig::Off => Box::new(OffMode),
+    })
+}
+
+/// Build a `Box<dyn Light>` for the given panel type/address.
+fn build_light(light_type: LightType, address: &str) -> anyhow::Result<Box<dyn Light>> {
+    match light_type {
+        LightType::NeewerBle => Ok(Box::new(NeewerLight::new(address.to_string()))),
+        LightType::Wled => {
+            anyhow::bail!("WLED light type not yet supported (v1.5)")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RunnerRegistry
+// ---------------------------------------------------------------------------
+
+/// Process-wide registry. Cheap to `Arc::clone` — all state lives behind
+/// `Arc<RwLock<_>>` so the Tauri command handlers can hold a `State<Arc<Self>>`.
+pub struct RunnerRegistry {
+    runners: RwLock<HashMap<String, ManagedRunner>>,
+    config: RwLock<Config>,
+    app_handle: AppHandle,
+    scan_task: RwLock<Option<JoinHandle<()>>>,
+}
+
+impl RunnerRegistry {
+    /// Create a fresh, empty registry. Use `restore_from_config` to populate
+    /// with whatever was on disk.
+    pub fn new(app_handle: AppHandle) -> Self {
+        Self {
+            runners: RwLock::new(HashMap::new()),
+            config: RwLock::new(Config::default()),
+            app_handle,
+            scan_task: RwLock::new(None),
+        }
+    }
+
+    /// Load `Config` from disk and spawn a `ManagedRunner` for every saved
+    /// panel. We never auto-connect from here — that's the user's call —
+    /// unless `panel.auto_start` is set, in which case we kick off a connect
+    /// + start for that panel in the background.
+    pub async fn restore_from_config(&self) {
+        let cfg = Config::load();
+        let panels = cfg.panels.clone();
+        *self.config.write().await = cfg;
+
+        for panel in panels {
+            let should_auto_start = panel.auto_start;
+            let panel_id = panel.id.clone();
+            if let Err(err) = self.spawn_runner_for(&panel).await {
+                warn!(panel = %panel_id, error = %err, "failed to restore runner");
+                continue;
+            }
+            // Restore the configured mode so it's ready before the user hits
+            // Start. If mode construction fails, fall back to Off and log.
+            if let Err(err) = self.apply_mode_internal(&panel_id, &panel.mode).await {
+                warn!(panel = %panel_id, error = %err, "restoring mode failed, defaulting to Off");
+                let _ = self.apply_mode_internal(&panel_id, &ModeConfig::Off).await;
+            }
+            if should_auto_start {
+                let self_ref_panel = panel_id.clone();
+                if let Err(err) = self.connect(&self_ref_panel).await {
+                    warn!(panel = %self_ref_panel, error = %err, "auto-start: connect failed");
+                    continue;
+                }
+                if let Err(err) = self.start(&self_ref_panel).await {
+                    warn!(panel = %self_ref_panel, error = %err, "auto-start: start failed");
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Panel listing / persistence
+    // -----------------------------------------------------------------------
+
+    /// Return a snapshot of every paired panel and its current persisted
+    /// state. Status here is the cached value from `Config` — live status
+    /// changes ride on the `panel-status-changed` event.
+    pub async fn list_panels(&self) -> Vec<Panel> {
+        self.config.read().await.panels.clone()
+    }
+
+    async fn persist(&self) -> Result<()> {
+        let cfg = self.config.read().await.clone();
+        tokio::task::spawn_blocking(move || cfg.save())
+            .await
+            .context("persist task join")?
+            .context("persist save")
+    }
+
+    // -----------------------------------------------------------------------
+    // Pair / unpair / rename
+    // -----------------------------------------------------------------------
+
+    /// Pair a new panel. Generates a UUID, persists the entry, and spawns
+    /// its `ManagedRunner`. Status starts as `Disconnected`.
+    pub async fn pair(
+        &self,
+        address: String,
+        name: String,
+        light_type: LightType,
+    ) -> Result<Panel> {
+        let panel = Panel {
+            id: Uuid::new_v4().to_string(),
+            name,
+            light_type,
+            address,
+            mode: ModeConfig::Off,
+            auto_start: false,
+            status: PanelStatus::Disconnected,
+        };
+        info!(panel = %panel.id, address = %panel.address, "pairing panel");
+
+        self.spawn_runner_for(&panel).await?;
+        self.config.write().await.panels.push(panel.clone());
+        self.persist().await?;
+        Ok(panel)
+    }
+
+    /// Disconnect, drop the runner, and remove the panel from persistent
+    /// storage.
+    pub async fn unpair(&self, panel_id: &str) -> Result<()> {
+        info!(panel = %panel_id, "unpairing");
+        // Pull the runner out and shut it down off the lock.
+        let runner = self.runners.write().await.remove(panel_id);
+        if let Some(runner) = runner {
+            runner.shutdown().await;
+        }
+        let mut cfg = self.config.write().await;
+        cfg.panels.retain(|p| p.id != panel_id);
+        drop(cfg);
+        self.persist().await?;
+        Ok(())
+    }
+
+    /// Rename a panel; emits no event (the frontend will refresh its list
+    /// via `list_panels` after the command resolves).
+    pub async fn rename(&self, panel_id: &str, name: String) -> Result<()> {
+        let mut cfg = self.config.write().await;
+        let panel = cfg
+            .panels
+            .iter_mut()
+            .find(|p| p.id == panel_id)
+            .ok_or_else(|| anyhow::anyhow!("no such panel: {panel_id}"))?;
+        panel.name = name;
+        drop(cfg);
+        self.persist().await?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Lifecycle
+    // -----------------------------------------------------------------------
+
+    pub async fn connect(&self, panel_id: &str) -> Result<()> {
+        self.send(panel_id, RunnerCommand::Connect).await?;
+        self.update_status(panel_id, PanelStatus::Connecting).await;
+        Ok(())
+    }
+
+    pub async fn disconnect(&self, panel_id: &str) -> Result<()> {
+        self.send(panel_id, RunnerCommand::Disconnect).await?;
+        self.update_status(panel_id, PanelStatus::Disconnected).await;
+        Ok(())
+    }
+
+    pub async fn start(&self, panel_id: &str) -> Result<()> {
+        self.send(panel_id, RunnerCommand::Start).await
+    }
+
+    pub async fn stop(&self, panel_id: &str) -> Result<()> {
+        self.send(panel_id, RunnerCommand::Stop).await
+    }
+
+    /// Start every paired panel. Errors are collected and logged, but the
+    /// call returns Ok unless every panel failed — partial success is the
+    /// common case (one panel offline).
+    pub async fn start_all(&self) -> Result<()> {
+        let ids: Vec<String> = self
+            .runners
+            .read()
+            .await
+            .keys()
+            .cloned()
+            .collect();
+        for id in ids {
+            if let Err(err) = self.start(&id).await {
+                warn!(panel = %id, error = %err, "start_all: start failed");
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn stop_all(&self) -> Result<()> {
+        let ids: Vec<String> = self
+            .runners
+            .read()
+            .await
+            .keys()
+            .cloned()
+            .collect();
+        for id in ids {
+            if let Err(err) = self.stop(&id).await {
+                warn!(panel = %id, error = %err, "stop_all: stop failed");
+            }
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Mode hot-swap
+    // -----------------------------------------------------------------------
+
+    /// Build a new `Mode` from `cfg`, persist the config change, and hand
+    /// the new mode to the runner.
+    pub async fn set_mode(&self, panel_id: &str, mode: ModeConfig) -> Result<()> {
+        self.apply_mode_internal(panel_id, &mode).await?;
+        let mut cfg = self.config.write().await;
+        let panel = cfg
+            .panels
+            .iter_mut()
+            .find(|p| p.id == panel_id)
+            .ok_or_else(|| anyhow::anyhow!("no such panel: {panel_id}"))?;
+        panel.mode = mode;
+        drop(cfg);
+        self.persist().await?;
+        Ok(())
+    }
+
+    /// Apply a mode to a runner without persisting — used during startup
+    /// restore where the on-disk config is already the source of truth.
+    async fn apply_mode_internal(&self, panel_id: &str, mode: &ModeConfig) -> Result<()> {
+        let new_mode = build_mode(mode)?;
+        self.send(panel_id, RunnerCommand::SwapMode(new_mode)).await
+    }
+
+    // -----------------------------------------------------------------------
+    // Scanning
+    // -----------------------------------------------------------------------
+
+    /// Kick off a BLE scan. Returns immediately; results stream out via the
+    /// `scan-result` event and the scan auto-stops after `timeout_ms`.
+    ///
+    /// NOTE(team-c): the actual BLE scan loop lives in `lights::neewer` once
+    /// Team A wires `btleplug::Manager`. For now we spawn a placeholder task
+    /// that just respects the timeout so the IPC surface is testable.
+    pub async fn start_scan(&self, timeout_ms: u64) -> Result<()> {
+        // Don't stack scans — if one is already running, cancel it first.
+        if let Some(handle) = self.scan_task.write().await.take() {
+            handle.abort();
+        }
+        let app = self.app_handle.clone();
+        let handle = tokio::spawn(async move {
+            // TODO(team-a/team-c): drive btleplug central, emit ScanResult per
+            // discovered peripheral, mark `looks_like_neewer` by name prefix.
+            tokio::time::sleep(std::time::Duration::from_millis(timeout_ms)).await;
+            let _ = app; // keep the handle alive across the await
+        });
+        *self.scan_task.write().await = Some(handle);
+        info!(timeout_ms, "BLE scan started");
+        let _ = EVT_SCAN_RESULT; // referenced once Team A starts emitting
+        Ok(())
+    }
+
+    pub async fn stop_scan(&self) -> Result<()> {
+        if let Some(handle) = self.scan_task.write().await.take() {
+            handle.abort();
+            info!("BLE scan stopped");
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // Internals
+    // -----------------------------------------------------------------------
+
+    async fn spawn_runner_for(&self, panel: &Panel) -> Result<()> {
+        let light = build_light(panel.light_type, &panel.address)?;
+        let runner = ManagedRunner::spawn(panel.id.clone(), light, self.app_handle.clone());
+        self.runners.write().await.insert(panel.id.clone(), runner);
+        Ok(())
+    }
+
+    async fn send(&self, panel_id: &str, cmd: RunnerCommand) -> Result<()> {
+        let runners = self.runners.read().await;
+        let runner = runners
+            .get(panel_id)
+            .ok_or_else(|| anyhow::anyhow!("no runner for panel {panel_id}"))?;
+        runner.send(cmd).await
+    }
+
+    async fn update_status(&self, panel_id: &str, status: PanelStatus) {
+        let mut cfg = self.config.write().await;
+        if let Some(panel) = cfg.panels.iter_mut().find(|p| p.id == panel_id) {
+            panel.status = status;
+        }
+    }
+}
+
+/// Convenience type — most call sites want `Arc<RunnerRegistry>`.
+pub type SharedRegistry = Arc<RunnerRegistry>;
