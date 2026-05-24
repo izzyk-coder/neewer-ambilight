@@ -65,6 +65,11 @@ enum RunnerCommand {
     Connect,
     Disconnect,
     Shutdown,
+    /// Re-emit the cached color with the current brightness gain. Sent after a
+    /// brightness change so the user sees the new gain without waiting for the
+    /// active mode to emit its next color (Solid mode never re-emits on its
+    /// own). Brightness lives in the shared `Arc<AtomicU8>`.
+    ReapplyBrightness,
 }
 
 /// Local wrapper around one paired panel. Spawns a Tokio task that owns the
@@ -110,10 +115,38 @@ impl ManagedRunner {
             .store(brightness.min(100), Ordering::Relaxed);
     }
 
+    /// Ask the runner to re-emit its cached color with the current brightness.
+    /// Best-effort: if the channel is full or closed we drop the request — the
+    /// next mode tick (or next brightness change) will catch up.
+    async fn reapply_brightness(&self) -> Result<()> {
+        self.send(RunnerCommand::ReapplyBrightness).await
+    }
+
     async fn shutdown(mut self) {
         let _ = self.tx.send(RunnerCommand::Shutdown).await;
         if let Some(handle) = self.task.take() {
             let _ = handle.await;
+        }
+    }
+}
+
+/// Push `rgb` to the panel with the current brightness gain applied. Shared
+/// between the `Emit::Color` path, the `ReapplyBrightness` command, and the
+/// idle heartbeat so all three behave identically.
+async fn write_color_with_gain(
+    light: &mut dyn Light,
+    panel_id: &str,
+    rgb: crate::ipc::ColorRgb,
+    brightness: &AtomicU8,
+) -> bool {
+    let gain = brightness.load(Ordering::Relaxed).min(100);
+    let mut hsi = crate::processing::color::srgb_to_hsi_with_floor(rgb, 40);
+    hsi.v = ((hsi.v as u16 * gain as u16) / 100) as u8;
+    match light.set_hsi(hsi).await {
+        Ok(()) => true,
+        Err(err) => {
+            warn!(panel = %panel_id, error = %err, "set_hsi failed");
+            false
         }
     }
 }
@@ -130,9 +163,23 @@ async fn run_loop(
     let mut mode: Box<dyn Mode> = Box::new(OffMode);
     let mut running = false;
     let mut connected = false;
-    // NOTE(team-c): once Team A's PanelRunner lands, the 67 ms throttle,
-    // 200 ms heartbeat, and RSSI keepalive move there. This minimal loop is
-    // just enough to drive the IPC plumbing end-to-end.
+    // The most recent color the active mode emitted, captured raw (before
+    // brightness gain). Used by:
+    //   - `ReapplyBrightness` — re-push on the next brightness change so the
+    //     user sees the new gain without waiting for another mode emission
+    //     (Solid mode emits exactly once on first tick).
+    //   - The idle heartbeat — see below.
+    let mut last_color: Option<crate::ipc::ColorRgb> = None;
+    // Timestamp of the last successful BLE write. The NEEWER panel's BLE link
+    // is known to go half-dead after long idle, so we resend `last_color`
+    // (with current brightness) if no write has happened in ~200 ms. We only
+    // do this *after* idle silence — not every tick — to avoid hammering the
+    // link while the mode is already pushing frames.
+    let mut last_write: Option<tokio::time::Instant> = None;
+    const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(200);
+    // NOTE(team-c): once Team A's PanelRunner lands, the 67 ms throttle and
+    // RSSI keepalive move there. This minimal loop is just enough to drive
+    // the IPC plumbing end-to-end (and now also handles the heartbeat).
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(33));
 
     loop {
@@ -144,6 +191,10 @@ async fn run_loop(
                     RunnerCommand::SwapMode(new_mode) => {
                         let mut old = std::mem::replace(&mut mode, new_mode);
                         old.close().await;
+                        // The new mode hasn't emitted yet; clear the cache so
+                        // brightness changes don't resurrect the previous
+                        // mode's color before the new one ticks.
+                        last_color = None;
                     }
                     RunnerCommand::Start => { running = true; }
                     RunnerCommand::Stop => { running = false; }
@@ -173,7 +224,31 @@ async fn run_loop(
                             }
                             connected = false;
                         }
+                        // Drop any cached state tied to the previous session.
+                        last_write = None;
                         emit_status(&app, &panel_id, PanelStatus::Disconnected, None);
+                    }
+                    RunnerCommand::ReapplyBrightness => {
+                        // Solid mode emits its color exactly once, so without
+                        // this re-push a brightness change would only become
+                        // visible the next time *something else* changes. If
+                        // we have nothing cached (no mode has emitted yet) or
+                        // we're not connected, this is a no-op — the next
+                        // emission will pick up the new gain anyway.
+                        if connected {
+                            if let Some(rgb) = last_color {
+                                if write_color_with_gain(
+                                    light.as_mut(),
+                                    &panel_id,
+                                    rgb,
+                                    &brightness,
+                                )
+                                .await
+                                {
+                                    last_write = Some(tokio::time::Instant::now());
+                                }
+                            }
+                        }
                     }
                     RunnerCommand::Shutdown => {
                         mode.close().await;
@@ -188,16 +263,24 @@ async fn run_loop(
                 if !running || !connected { continue; }
                 match mode.tick().await {
                     Ok(Emit::Color(rgb)) => {
+                        // Cache the raw (pre-gain) color first so any later
+                        // `ReapplyBrightness` or heartbeat uses the same
+                        // source the mode just emitted.
+                        last_color = Some(rgb);
                         // Apply the per-panel brightness gain: convert sRGB →
                         // HSI (with the standard saturation floor of 40 so
                         // desaturated samples still drive visible color),
                         // scale the V channel by brightness/100, then push
                         // HSI to the light directly to avoid the round-trip.
-                        let gain = brightness.load(Ordering::Relaxed).min(100);
-                        let mut hsi = crate::processing::color::srgb_to_hsi_with_floor(rgb, 40);
-                        hsi.v = ((hsi.v as u16 * gain as u16) / 100) as u8;
-                        if let Err(err) = light.set_hsi(hsi).await {
-                            warn!(panel = %panel_id, error = %err, "set_hsi failed");
+                        if write_color_with_gain(
+                            light.as_mut(),
+                            &panel_id,
+                            rgb,
+                            &brightness,
+                        )
+                        .await
+                        {
+                            last_write = Some(tokio::time::Instant::now());
                         }
                         // Surface the *source* color to the UI swatch — the
                         // slider is a separate visual indicator of gain.
@@ -206,9 +289,34 @@ async fn run_loop(
                     Ok(Emit::Scene(preset)) => {
                         if let Err(err) = light.set_scene(preset).await {
                             warn!(panel = %panel_id, error = %err, "set_scene failed");
+                        } else {
+                            last_write = Some(tokio::time::Instant::now());
                         }
                     }
-                    Ok(Emit::None) => {}
+                    Ok(Emit::None) => {
+                        // Heartbeat: if the mode is idle (e.g. Solid after its
+                        // first emission) and the BLE link has been quiet for
+                        // ≥200 ms, resend the cached color with the current
+                        // brightness. This both keeps the link warm and acts
+                        // as a safety net for brightness changes that arrived
+                        // between drop-handling and the channel.
+                        if let (Some(rgb), Some(last)) = (last_color, last_write) {
+                            if tokio::time::Instant::now().duration_since(last)
+                                >= HEARTBEAT_INTERVAL
+                            {
+                                if write_color_with_gain(
+                                    light.as_mut(),
+                                    &panel_id,
+                                    rgb,
+                                    &brightness,
+                                )
+                                .await
+                                {
+                                    last_write = Some(tokio::time::Instant::now());
+                                }
+                            }
+                        }
+                    }
                     Err(err) => {
                         warn!(panel = %panel_id, error = %err, "mode tick failed");
                     }
@@ -566,13 +674,21 @@ impl RunnerRegistry {
     pub async fn set_brightness(&self, panel_id: &str, brightness: u8) -> Result<()> {
         let brightness = brightness.min(100);
         // Update the live runner's shared atomic first so the next tick picks
-        // up the new gain without waiting for any IO.
+        // up the new gain without waiting for any IO. Then nudge the runner to
+        // re-emit its cached color so modes that only emit once (Solid) still
+        // reflect the new gain immediately instead of waiting for the user to
+        // change something else.
         {
             let runners = self.runners.read().await;
             let runner = runners
                 .get(panel_id)
                 .ok_or_else(|| anyhow::anyhow!("no runner for panel {panel_id}"))?;
             runner.set_brightness(brightness);
+            if let Err(err) = runner.reapply_brightness().await {
+                // Best-effort — if the runner's channel is closed (panel
+                // shutting down), the persisted value still wins on next boot.
+                warn!(panel = %panel_id, error = %err, "reapply_brightness failed");
+            }
         }
         // Persist the change.
         let mut cfg = self.config.write().await;
